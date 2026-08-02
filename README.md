@@ -1,62 +1,67 @@
-# The Meridian Bank Siege
+# Interactive Story Engine
 
-A terminal-based hostage negotiation game powered by AI dialogue and four core data structures.
+> A Python-based interactive narrative engine driven by custom data structures (Directed Graphs, Binary Trees, Stacks, Linked Lists) and Anthropic AI dialogue generation.
+
+[![Run on Replit](https://replit.com/badge/github/harshithkv07/interactive-storyengine)](https://replit.com/new/github/harshithkv07/interactive-storyengine)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/harshithkv07/interactive-storyengine/blob/main/demo.ipynb)
 
 ---
 
-## How to Run
+## 🎬 Live Demo
 
+*Test the engine directly in your browser without local setup using the **Run on Replit** or **Open in Colab** badges above!*
+
+<details>
+<summary><b>🔍 Click to view CLI Output Preview</b></summary>
+
+```text
+==================================================
+           INTERACTIVE STORY ENGINE               
+==================================================
+[Current Node]: Chapter 1 - The Crossroads
+[DSA State]: DirectedGraph(Nodes: 4) | Stack(Depth: 1)
+
+> Option 1: Enter the Dark Forest (Traverse Edge)
+> Option 2: Talk to the Keeper (Trigger Anthropic AI Dialogue)
+```
+</details>
+
+## Features
+- **DSA-Driven Storytelling**: Utilizes custom implementation of Directed Graphs, Binary Trees, Stacks, and Linked Lists to manage story branching and state history.
+- **AI Dialogue Generator**: Integration with Anthropic API (anthropic) for dynamic NPC responses.
+- **Rich Terminal UI**: Formatted output powered by rich.
+
+## Tech Stack
+| Component | Technology |
+| --- | --- |
+| Language | Python 3.10+ |
+| AI Integration | Anthropic API |
+| Terminal Formatting | Rich |
+| Core Architecture | Custom DSA Data Structures |
+
+## Getting Started
+
+### Prerequisites
+- Python 3.10+
+- Anthropic API Key (set in .env)
+
+### Local Setup
+Clone the repository:
+```bash
+git clone https://github.com/harshithkv07/interactive-storyengine.git
+cd interactive-storyengine
+```
+
+Install dependencies:
 ```bash
 pip install -r requirements.txt
+```
 
-set ANTHROPIC_API_KEY=sk-ant-...      # Windows
-# export ANTHROPIC_API_KEY=sk-ant-...  # macOS/Linux
-
+Set API Key & Run:
+```bash
+export ANTHROPIC_API_KEY="your-api-key"
 python main.py
 ```
 
----
-
-## Data Structures
-
-| Structure | File | Role in Game |
-|---|---|---|
-| Binary Tree | `dsa_structures/binary_tree.py` | Scene decision branching |
-| Stack (LIFO) | `dsa_structures/stack.py` | Journey history & undo |
-| Singly Linked List | `dsa_structures/linked_list.py` | Hostage priority chain |
-| Directed Graph | `dsa_structures/directed_graph.py` | Full story map & pathfinding |
-
----
-
-## Project Structure
-
-```
-main.py                          ← Entry point (splash + briefing)
-requirements.txt
-dsa_structures/
-  binary_tree.py                 ← StoryNode, StoryBinaryTree
-  stack.py                       ← DecisionRecord, DecisionStack
-  linked_list.py                 ← Hostage, HostageChain
-  directed_graph.py              ← Edge, StoryGraph
-engine/
-  story_data.py                  ← Builds all 4 DSA structures with story data
-  dialogue_ai.py                 ← GhostDialogue (Claude claude-sonnet-4-6)
-  game_engine.py                 ← Main game loop
-```
-
-## In-Game Commands
-
-| Key | Action |
-|---|---|
-| `1` / `2` | Make a choice |
-| `B` | Undo last decision |
-| `H` | View hostage list |
-| `S` | View decision stack |
-| `M` | View scene map |
-| `Q` | Quit |
-
----
-
-> **Note:** Files inside `engine/` (story_data.py, dialogue_ai.py, game_engine.py)
-> are outside the DSA syllabus scope and serve as glue code only.
-> All assessable DSA logic lives exclusively in `dsa_structures/`.
+## License
+Distributed under the MIT License.

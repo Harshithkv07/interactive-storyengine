@@ -1,392 +1,353 @@
 """
-game_engine.py — Main Game Loop
-=================================
-Ties all four DSA structures and the AI dialogue layer together.
-
-  run_game() ← called from main.py
-
-Screen sections each turn:
-  ┌─────────────────────────────────────────┐
-  │  HEADER: trust bar │ hostages │ act name │
-  ├─────────────────────────────────────────┤
-  │  SCENE PANEL  (description)             │
-  ├─────────────────────────────────────────┤
-  │  GHOST PANEL  (AI dialogue)             │
-  ├─────────────────────────────────────────┤
-  │  CHOICES TABLE  (numbered)              │
-  └─────────────────────────────────────────┘
+game_engine.py — The Meridian Bank Siege
+==========================================
+Drives the full game loop.
+Rich layout: header (trust bar, hostage count, act), scene panel,
+Ghost's response panel, choices panel.
+Handles all player input, trust updates, hostage releases, and endings.
 """
 
 from __future__ import annotations
 import time
-import sys
+from typing import Optional
 
-from rich.console    import Console
-from rich.panel      import Panel
-from rich.table      import Table
-from rich.text       import Text
-from rich.rule       import Rule
-from rich.progress   import Progress, SpinnerColumn, TextColumn
-from rich.prompt     import Prompt
-from rich            import box
+from rich.console   import Console
+from rich.layout    import Layout
+from rich.panel     import Panel
+from rich.progress  import Progress, BarColumn, TextColumn
+from rich.table     import Table
+from rich.text      import Text
+from rich.rule      import Rule
+from rich.prompt    import Prompt
+from rich           import box
+from rich.spinner   import Spinner
+from rich.live      import Live
 
 from dsa_structures.binary_tree    import StoryBinaryTree, StoryNode
-from dsa_structures.stack          import DecisionStack
-from dsa_structures.linked_list    import HostageChain
 from dsa_structures.directed_graph import StoryGraph
+from dsa_structures.linked_list    import HostageChain
+from dsa_structures.stack          import DecisionStack
 from engine.story_data             import build_story
 from engine.dialogue_ai            import GhostDialogue
 
 console = Console()
 
-# ------------------------------------------------------------------ #
-#  Act mapping — scene_id prefix → act label                          #
-# ------------------------------------------------------------------ #
+# ── Trust thresholds ──────────────────────────────────────────────────
+TRUST_MAX       = 40
+TRUST_START     = 8
+BEST_ENDING     = 28
+MID_ENDING      = 16
+RELEASE_TRIGGER = 3   # trust delta that triggers hostage release
 
-ACT_LABELS: dict[str, str] = {
-    "first_contact":        "ACT 1 — The Opening",
-    "empathy_open":         "ACT 2 — Building Trust",
-    "demand_surrender":     "ACT 2 — Losing Ground",
-    "apologise_recovery":   "ACT 2 — Recovery",
-    "ask_motive":           "ACT 3 — The Revelation",
-    "offer_supplies":       "ACT 3 — Buying Time",
-    "stay_patient":         "ACT 3 — Patience",
-    "expose_conspiracy":    "ACT 4 — Point of No Return",
-    "reason_with_ghost":    "ACT 4 — Reasoning",
-    "release_tommy":        "ACT 4 — The Gesture",
-    "trust_broken":         "ACT 4 — Last Resort",
-    "ghost_breaks_down":    "ACT 5 — The Finale",
-    "negotiate_testimony":  "ACT 5 — The Deal",
-    "last_chance":          "ACT 5 — Final Appeal",
-    "swat_interferes":      "ACT 5 — Breach",
-    "ending_ghost_surrenders": "★ ENDING — Peaceful Surrender",
-    "ending_ghost_arrested":   "★ ENDING — Ghost Arrested",
-    "ending_swat_breach":      "★ ENDING — SWAT Breach",
+# ── Scene → Act label mapping ──────────────────────────────────────
+ACT_MAP = {
+    "s01": "ACT I  — FIRST CONTACT",
+    "s02": "ACT I  — FIRST CONTACT",
+    "s03": "ACT I  — FIRST CONTACT",
+    "s04": "ACT I  — FIRST CONTACT",
+    "s05": "ACT II — THE CLOCK STARTS",
+    "s06": "ACT II — THE CLOCK STARTS",
+    "s07": "ACT II — THE CLOCK STARTS",
+    "s08": "ACT II — THE CLOCK STARTS",
+    "s09": "ACT III — THE UNRAVELLING",
+    "s10": "ACT III — THE UNRAVELLING",
+    "s11": "ACT III — THE UNRAVELLING",
+    "s12": "ACT III — THE UNRAVELLING",
+    "s13": "ACT III — THE UNRAVELLING",
+    "s14": "ACT IV — BETRAYAL & PRESSURE",
+    "s15": "ACT IV — BETRAYAL & PRESSURE",
+    "s16": "ACT IV — BETRAYAL & PRESSURE",
+    "s17": "ACT IV — BETRAYAL & PRESSURE",
+    "s18": "ACT IV — BETRAYAL & PRESSURE",
+    "s19": "ACT V  — POINT OF NO RETURN",
+    "s20": "ACT V  — POINT OF NO RETURN",
+    "s21": "ACT V  — POINT OF NO RETURN",
+    "s22": "ACT V  — POINT OF NO RETURN",
+    "s23": "ACT VI — THE ENDING",
+    "s24": "ACT VI — THE ENDING",
+    "end": "RESOLUTION",
 }
 
 
-# ------------------------------------------------------------------ #
-#  Trust bar                                                           #
-# ------------------------------------------------------------------ #
-
-def _trust_bar(trust: int) -> Text:
-    """Render a coloured 15-pip trust bar."""
-    filled   = max(0, min(trust, 15))
-    bar      = "█" * filled + "░" * (15 - filled)
-    if trust <= 4:
-        style = "bold red"
-    elif trust <= 9:
-        style = "bold yellow"
-    else:
-        style = "bold green"
-    return Text(f" TRUST [{bar}] {trust:>2}/15 ", style=style)
+def _act_label(scene_id: str) -> str:
+    prefix = scene_id[:3]
+    return ACT_MAP.get(prefix, "")
 
 
-# ------------------------------------------------------------------ #
-#  Header                                                              #
-# ------------------------------------------------------------------ #
+def _trust_color(trust: int) -> str:
+    if trust >= BEST_ENDING:
+        return "bright_green"
+    if trust >= MID_ENDING:
+        return "yellow"
+    return "red"
 
-def _show_header(trust: int, hostages_remaining: int, scene_id: str) -> None:
-    """Print a one-line header: trust bar | hostages | act name."""
-    act = ACT_LABELS.get(scene_id, "")
-    t   = Table.grid(expand=True)
-    t.add_column(justify="left")
-    t.add_column(justify="center")
-    t.add_column(justify="right")
-    t.add_row(
-        _trust_bar(trust),
-        Text(f"👥 Hostages: {hostages_remaining}", style="bold magenta"),
-        Text(act, style="dim cyan"),
+
+def _trust_bar(trust: int) -> str:
+    filled  = int((trust / TRUST_MAX) * 20)
+    empty   = 20 - filled
+    color   = _trust_color(trust)
+    bar     = f"[{color}]{'█' * filled}[/{color}][dim]{'░' * empty}[/dim]"
+    return bar
+
+
+def _render_header(trust: int, hostages: int, scene_id: str) -> Panel:
+    act    = _act_label(scene_id)
+    bar    = _trust_bar(trust)
+    color  = _trust_color(trust)
+    label  = "CRITICAL" if trust < MID_ENDING else ("STABLE" if trust >= BEST_ENDING else "TENSE")
+
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(justify="left",  ratio=3)
+    grid.add_column(justify="center",ratio=2)
+    grid.add_column(justify="right", ratio=3)
+
+    grid.add_row(
+        f"[bold {color}]TRUST  {bar}  {trust}/{TRUST_MAX}  [{label}][/bold {color}]",
+        f"[bold white]{act}[/bold white]",
+        f"[bold cyan]HOSTAGES INSIDE: {hostages}[/bold cyan]",
     )
-    console.print(Panel(t, border_style="dim white", padding=(0, 1)))
+    return Panel(grid, style="on #0D1B2A", padding=(0, 1))
 
 
-# ------------------------------------------------------------------ #
-#  Ghost thinking spinner                                              #
-# ------------------------------------------------------------------ #
-
-def _ghost_thinking() -> None:
-    """Show a 0.8s spinner before Ghost responds."""
-    with Progress(
-        SpinnerColumn(style="red"),
-        TextColumn("[dim red]Ghost is thinking...[/dim red]"),
-        transient=True,
-        console=console,
-    ) as prog:
-        prog.add_task("", total=None)
-        time.sleep(0.8)
-
-
-# ------------------------------------------------------------------ #
-#  Scene display                                                       #
-# ------------------------------------------------------------------ #
-
-def _show_scene(node: StoryNode) -> None:
-    """Render the scene description panel."""
-    console.print(
-        Panel(
-            Text(node.description, style="white"),
-            title=f"[bold white]{node.scene_id.replace('_', ' ').upper()}[/bold white]",
-            border_style="white",
-            padding=(1, 2),
-        )
+def _render_scene(node: StoryNode) -> Panel:
+    return Panel(
+        Text(node.description.strip(), style="white"),
+        title=f"[bold red]◆ {node.scene_id.upper()}[/bold red]",
+        border_style="red",
+        padding=(1, 2),
     )
 
 
-def _show_ghost(reply: str) -> None:
-    """Render Ghost's AI dialogue in a dark red panel."""
-    console.print(
-        Panel(
-            Text(f'"{reply}"', style="italic white"),
-            title="[bold red]GHOST[/bold red]",
-            border_style="red",
-            style="on black",
+def _render_ghost(response: str) -> Panel:
+    return Panel(
+        Text(f'"{response}"', style="italic #FFD700"),
+        title="[bold #8B0000]  G H O S T  [/bold #8B0000]",
+        border_style="#8B0000",
+        style="on #1A0000",
+        padding=(1, 2),
+    )
+
+
+def _render_choices(choice_a: str, choice_b: str, trust: int) -> Panel:
+    t = Table.grid(padding=(0, 1))
+    t.add_column(min_width=5)
+    t.add_column()
+    t.add_row("[bold cyan][1][/bold cyan]", f"[white]{choice_a}[/white]")
+    t.add_row("[bold cyan][2][/bold cyan]", f"[white]{choice_b}[/white]")
+    t.add_row("", "")
+    t.add_row("[dim][H][/dim]", "[dim]Hostage status[/dim]")
+    t.add_row("[dim][S][/dim]", "[dim]Decision stack[/dim]")
+    t.add_row("[dim][M][/dim]", "[dim]Story map (tree)[/dim]")
+    t.add_row("[dim][Q][/dim]", "[dim]Quit[/dim]")
+    return Panel(t, title="[bold yellow]YOUR MOVE[/bold yellow]",
+                 border_style="yellow", padding=(0, 2))
+
+
+def _spinner_pause(message: str, seconds: float = 1.4) -> None:
+    with Live(Spinner("dots", text=f"[dim]{message}[/dim]"),
+              console=console, refresh_per_second=10):
+        time.sleep(seconds)
+
+
+def _release_hostage(chain: HostageChain) -> Optional[object]:
+    """Release the head hostage and display a dramatic message."""
+    released = chain.release_next()
+    if released:
+        console.print()
+        console.print(Rule(f"[bold green]  HOSTAGE RELEASED  [/bold green]", style="green"))
+        console.print(Panel(
+            f"[bold green]{released.name}[/bold green] — Age {released.age} — {released.condition.upper()}\n"
+            f"[dim]{released.note}[/dim]",
+            title="[green]WALKS FREE[/green]",
+            border_style="green",
             padding=(0, 2),
-        )
-    )
+        ))
+        console.print(Rule(style="green"))
+        console.print()
+        time.sleep(2.0)
+    return released
 
 
-# ------------------------------------------------------------------ #
-#  Choices table                                                       #
-# ------------------------------------------------------------------ #
-
-def _show_choices(choices: list, back_available: bool) -> None:
-    """Render the numbered choices and command reference."""
-    table = Table(box=box.SIMPLE, show_header=False, padding=(0, 1))
-    table.add_column(justify="right",  style="bold cyan",  min_width=3)
-    table.add_column(justify="left",   style="white")
-    table.add_column(justify="center", style="dim green",  min_width=5)
-
-    for i, edge in enumerate(choices, 1):
-        sign  = f"+{edge.trust_change}" if edge.trust_change > 0 else str(edge.trust_change) if edge.trust_change < 0 else "±0"
-        col   = "green" if edge.trust_change > 0 else ("red" if edge.trust_change < 0 else "dim")
-        table.add_row(f"[{i}]", edge.label, Text(sign, style=col))
-
-    # Command hints
-    cmds = []
-    if back_available:
-        cmds.append("[B] Back")
-    cmds += ["[H] Hostages", "[S] Stack", "[M] Map", "[Q] Quit"]
-    table.add_row("", Text("  ·  ".join(cmds), style="dim white"), "")
-
-    console.print(table)
-
-
-# ------------------------------------------------------------------ #
-#  Ending screen                                                       #
-# ------------------------------------------------------------------ #
-
-def _show_ending(
-    node: StoryNode,
-    stack: DecisionStack,
-    trust: int,
-    hostages_freed: int,
-) -> None:
-    """Grand ending panel + end-game report + journey recap."""
-    console.print()
-    console.print(Rule("[bold red]SIEGE OVER[/bold red]"))
+def _show_ending(node: StoryNode, trust: int, stack: DecisionStack) -> None:
+    console.clear()
     console.print()
 
-    if "surrenders" in node.scene_id:
-        border, title_style, ending_type = "green",  "bold green",  "Peaceful Surrender"
-    elif "arrested" in node.scene_id:
-        border, title_style, ending_type = "yellow", "bold yellow", "Ghost Arrested"
+    # Determine which ending based on trust
+    if trust >= BEST_ENDING or node.scene_id == "end_ghost_walks":
+        color   = "bright_green"
+        title   = "GHOST WALKS"
+    elif trust >= MID_ENDING or node.scene_id == "end_the_deal":
+        color   = "yellow"
+        title   = "THE DEAL"
     else:
-        border, title_style, ending_type = "red",    "bold red",    "SWAT Breach"
+        color   = "red"
+        title   = "THE BREACH"
 
-    act = ACT_LABELS.get(node.scene_id, node.scene_id)
+    console.print(Rule(f"[bold {color}]  {title}  [/bold {color}]", style=color))
+    console.print()
+    console.print(Panel(
+        Text(node.description.strip(), style="white"),
+        border_style=color,
+        padding=(1, 3),
+    ))
+    console.print()
+    console.print(Rule(style=color))
 
-    # ── Ending narrative panel ───────────────────────────────────── #
-    console.print(
-        Panel(
-            Text(
-                node.description + "\n\n" + f'Ghost: "{node.ghost_dialogue}"',
-                style="white", justify="left",
-            ),
-            title=f"[{title_style}]{act}[/{title_style}]",
-            border_style=border,
-            padding=(1, 3),
-        )
-    )
+    # Stats
+    console.print()
+    console.print(Panel(
+        f"[bold]Final trust:[/bold]  [{_trust_color(trust)}]{trust}/{TRUST_MAX}[/{_trust_color(trust)}]\n"
+        f"[bold]Decisions made:[/bold]  {stack.size()}\n"
+        f"[bold]Ending:[/bold]  [bold {color}]{title}[/bold {color}]",
+        title="[bold]CASE CLOSED[/bold]",
+        border_style="dim",
+        padding=(0, 2),
+    ))
     console.print()
 
-    # ── End-game report panel ────────────────────────────────────── #
-    if trust <= 4:
-        trust_colour = "red"
-    elif trust <= 9:
-        trust_colour = "yellow"
-    else:
-        trust_colour = "green"
-
-    report = Table.grid(padding=(0, 2))
-    report.add_column(justify="right",  style="dim white")
-    report.add_column(justify="left",   style="bold white")
-    report.add_row("Ending",          f"[{title_style}]{ending_type}[/{title_style}]")
-    report.add_row("Scenes visited",  f"[bold white]{stack.size()}[/bold white]")
-    report.add_row("Final trust",     f"[bold {trust_colour}]{trust}/15[/bold {trust_colour}]")
-    report.add_row("Hostages freed",  f"[bold green]{hostages_freed}[/bold green] / 6")
-
-    console.print(
-        Panel(
-            report,
-            title="[bold cyan]End-Game Report[/bold cyan]",
-            border_style="cyan",
-            padding=(1, 3),
-        )
-    )
-    console.print()
-
-    # ── Journey recap ────────────────────────────────────────────── #
-    console.print(Rule("[dim]Your Journey[/dim]"))
-    console.print()
+    # Decision stack summary
+    console.print("[dim]Your negotiation record:[/dim]")
     stack.display()
     console.print()
 
 
-# ------------------------------------------------------------------ #
-#  Main game loop                                                      #
-# ------------------------------------------------------------------ #
-
 def run_game() -> None:
-    """Entry point — called from main.py."""
+    """Main game loop."""
+
+    # ── Build story ──────────────────────────────────────────────────
+    _spinner_pause("Patching into crisis line...", 1.5)
+    story    = build_story()
+    tree:    StoryBinaryTree  = story["tree"]
+    graph:   StoryGraph       = story["graph"]
+    chain:   HostageChain     = story["hostages"]
+    stack:   DecisionStack    = story["stack"]
+    ghost    = GhostDialogue()
+
+    trust      = TRUST_START
+    current_id = "s01_first_call"
+    releases_pending = 0  # accumulated positive delta for hostage triggers
+    interaction_count = 0  # track how many choices the player has made
+
     while True:
-        data      = build_story()
-        tree:     StoryBinaryTree = data["tree"]
-        graph:    StoryGraph      = data["graph"]
-        hostages: HostageChain    = data["hostages"]
-        stack:    DecisionStack   = data["stack"]
-        ghost     = GhostDialogue()
-        trust     = 5                # starting trust
-        scene_id  = "first_contact"
-
-        try:
-            _game_loop(tree, graph, hostages, stack, ghost, trust, scene_id)
-        except KeyboardInterrupt:
-            console.print("\n[dim]Negotiation abandoned.[/dim]")
-            sys.exit(0)
-
-        console.print()
-        again = Prompt.ask("[bold white]Play Again?[/bold white]", choices=["y", "n"], default="n")
-        if again == "n":
-            console.print("[dim]The siege is over.[/dim]")
-            break
         console.clear()
 
-
-def _game_loop(
-    tree:     StoryBinaryTree,
-    graph:    StoryGraph,
-    hostages: HostageChain,
-    stack:    DecisionStack,
-    ghost:    GhostDialogue,
-    trust:    int,
-    scene_id: str,
-) -> None:
-    hostages_start  = hostages.count()   # track how many we began with
-
-    while True:
-        console.print()
-        console.print(Rule(style="dim white"))
-        console.print()
-
-        # ── 1. Get current node ─────────────────────────────────── #
-        node = tree.find(scene_id)
+        # ── Fetch scene ──────────────────────────────────────────────
+        node = tree.find(current_id)
         if node is None:
-            console.print(f"[red]Scene '{scene_id}' not found in tree.[/red]")
+            console.print(f"[red]Scene '{current_id}' not found.[/red]")
             break
 
-        # ── 2. Header ───────────────────────────────────────────── #
-        _show_header(trust, hostages.count(), scene_id)
-        console.print()
-
-        # ── 3. Scene description ─────────────────────────────────── #
-        _show_scene(node)
-        console.print()
-
-        # ── 4. Ghost AI response ─────────────────────────────────── #
-        _ghost_thinking()
-        ghost_line = ghost.get_response(
-            player_action      = f"The negotiator enters scene: {node.scene_id}. Context: {node.description[:120]}",
-            current_scene      = scene_id,
-            trust_level        = trust,
-            hostages_remaining = hostages.count(),
-        )
-        _show_ghost(ghost_line)
-        console.print()
-
-        # ── 5. Ending check ─────────────────────────────────────── #
-        hostages_freed = hostages_start - hostages.count()
+        # ── Handle ending ────────────────────────────────────────────
         if node.is_ending:
-            _show_ending(node, stack, trust, hostages_freed)
+            _show_ending(node, trust, stack)
+            again = Prompt.ask(
+                "\n[bold yellow]Play again?[/bold yellow]",
+                choices=["y", "n"], default="n"
+            )
+            if again == "y":
+                run_game()
             return
 
-        # ── 6. Choices ───────────────────────────────────────────── #
-        choices = graph.get_choices(scene_id)
-        if not choices:
-            console.print("[dim]No paths forward. The negotiation ends here.[/dim]")
-            _show_ending(node, stack, trust, hostages_freed)
-            return
-
-        _show_choices(choices, back_available=not stack.is_empty())
+        # ── Render header ────────────────────────────────────────────
+        console.print(_render_header(trust, chain.count(), current_id))
         console.print()
 
-        # ── 7. Input loop ────────────────────────────────────────── #
-        valid = {str(i): c for i, c in enumerate(choices, 1)}
+        # ── Render scene ─────────────────────────────────────────────
+        console.print(_render_scene(node))
+        console.print()
 
+        # ── Show choices ─────────────────────────────────────────────
+        console.print(_render_choices(node.choice_a, node.choice_b, trust))
+
+        # ── Input loop ───────────────────────────────────────────────
         while True:
-            raw = Prompt.ask("[bold cyan]>[/bold cyan]").strip().upper()
+            raw = Prompt.ask("\n[bold yellow]>[/bold yellow]").strip().upper()
 
-            # — Numbered choice ——————————————————————————————————— #
-            if raw in valid:
-                edge       = valid[raw]
-                trust      = max(0, min(15, trust + edge.trust_change))
-                stack.push(scene_id, edge.label, trust)
-
-                # Release a hostage on positive trust moves (if any left)
-                if edge.trust_change > 0 and hostages.count() > 1:
-                    released = hostages.release_next()
-                    if released:
-                        console.print(
-                            f"[bold green]★ {released.name} is released.[/bold green]"
-                        )
-                        time.sleep(0.6)
-
-                scene_id = edge.to_scene
-                break
-
-            # — Back ——————————————————————————————————————————————— #
-            elif raw == "B":
-                if stack.is_empty():
-                    console.print("[dim]Nothing to go back to.[/dim]")
-                else:
-                    record   = stack.pop()
-                    scene_id = record.scene_id
-                    trust    = record.trust_at_entry
-                    console.print(f"[dim]↩ Back to {scene_id} (trust restored to {trust})[/dim]")
-                    break
-
-            # — Hostages ——————————————————————————————————————————— #
-            elif raw == "H":
-                console.print()
-                hostages.display()
-                console.print()
-
-            # — Stack ————————————————————————————————————————————— #
-            elif raw == "S":
-                console.print()
+            if raw == "H":
+                chain.display()
+                continue
+            if raw == "S":
                 stack.display()
-                console.print()
+                continue
+            if raw == "M":
+                tree.display_tree()
+                continue
+            if raw == "Q":
+                console.print("[dim]Negotiation terminated.[/dim]")
+                return
+            if raw not in ("1", "2"):
+                console.print("[dim]Enter 1 or 2.[/dim]")
+                continue
 
-            # — Map ——————————————————————————————————————————————— #
-            elif raw == "M":
-                console.print()
-                graph.display()
-                console.print()
+            # ── Process choice ────────────────────────────────────────
+            choice_num = int(raw)
+            choice_label = node.choice_a if choice_num == 1 else node.choice_b
 
-            # — Quit ——————————————————————————————————————————————— #
-            elif raw == "Q":
-                console.print("[dim]Negotiation abandoned.[/dim]")
+            # Determine next scene from tree (choice 1=left, choice 2=right)
+            if choice_num == 1:
+                next_node = node.left
+            else:
+                next_node = node.right
+            next_id = next_node.scene_id if next_node else current_id
+
+            # Get trust delta from graph — match edge by destination scene_id
+            edges = graph.get_choices(current_id)
+            delta = 0
+            for edge in edges:
+                if edge.to_scene == next_id:
+                    delta = edge.trust_change
+                    break
+            # Fallback: if no edge points exactly to next_id, use positional index
+            if delta == 0 and len(edges) >= choice_num:
+                delta = edges[choice_num - 1].trust_change
+
+            # Clamp trust
+            old_trust = trust
+            trust     = max(0, min(TRUST_MAX, trust + delta))
+
+            # Track interactions
+            interaction_count += 1
+
+            # Push to stack
+            stack.push(current_id, choice_label[:40], old_trust)
+
+            # Ghost reacts to the choice
+            console.print()
+            _spinner_pause("Ghost considers...", 1.1)
+            reaction = ghost.get_response(
+                player_action=choice_label,
+                current_scene=current_id,
+                trust_level=trust,
+                hostages_remaining=chain.count(),
+            )
+            console.print(_render_ghost(reaction))
+            console.print()
+
+            # Trust delta display
+            if delta > 0:
+                console.print(f"[bold green]  TRUST +{delta}  ({old_trust} → {trust})[/bold green]")
+            elif delta < 0:
+                console.print(f"[bold red]  TRUST {delta}  ({old_trust} → {trust})[/bold red]")
+            else:
+                console.print(f"[dim]  TRUST unchanged ({trust})[/dim]")
+
+            # Hostage release logic — only starts after 8 interactions
+            releases_pending += max(0, delta)
+            if interaction_count >= 8:
+                while releases_pending >= RELEASE_TRIGGER and chain.count() > 1:
+                    releases_pending -= RELEASE_TRIGGER
+                    _release_hostage(chain)
+
+            # Low-trust hard-fail check
+            if trust <= 0:
+                breach_node = tree.find("end_the_breach")
+                if breach_node:
+                    console.print()
+                    console.print(Rule("[bold red]NEGOTIATION COLLAPSED[/bold red]", style="red"))
+                    time.sleep(1.5)
+                    _show_ending(breach_node, trust, stack)
                 return
 
-            else:
-                console.print("[dim]Invalid input. Enter a number, B, H, S, M, or Q.[/dim]")
+            time.sleep(1.5)
+            current_id = next_id
+            break

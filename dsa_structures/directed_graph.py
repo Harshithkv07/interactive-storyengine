@@ -1,17 +1,17 @@
 """
-Directed Graph — Story Scene Map
-===================================
-Role: Maps all scenes in the bank as a directed graph.
-Each scene is a node. Each edge is a player choice with a trust impact.
-Used by the engine to look up available choices from any scene.
+Directed Graph — Story Path Map
+================================
+Role: Maps every scene transition as a directed edge with a trust_change weight.
+get_choices() returns the valid options from any scene.
+has_path() uses BFS to check if an ending is still reachable.
 
 Kept intentionally simple — every line explainable in a classroom.
 """
 
 from __future__ import annotations
+from dataclasses import dataclass
+from typing      import Dict, List
 from collections import deque
-from dataclasses  import dataclass
-from typing       import Optional
 
 from rich.console import Console
 from rich.table   import Table
@@ -28,8 +28,8 @@ console = Console()
 @dataclass
 class Edge:
     to_scene:     str
-    label:        str
-    trust_change: int       # positive = trust gained, negative = trust lost
+    label:        str   # the choice text shown to the player
+    trust_change: int   # positive = trust gained, negative = trust lost
 
 
 # ------------------------------------------------------------------ #
@@ -37,13 +37,13 @@ class Edge:
 # ------------------------------------------------------------------ #
 
 class StoryGraph:
-    """Directed graph of story scenes connected by labelled edges."""
+    """Directed graph — adjacency list of story scenes and transitions."""
 
     def __init__(self) -> None:
-        self._adj: dict[str, list[Edge]] = {}   # adjacency list
+        self._adj: Dict[str, List[Edge]] = {}
 
     def add_scene(self, scene_id: str) -> None:
-        """Register a scene. Safe to call twice — won't overwrite edges."""
+        """Register a scene vertex (no edges yet)."""
         if scene_id not in self._adj:
             self._adj[scene_id] = []
 
@@ -53,99 +53,79 @@ class StoryGraph:
         self.add_scene(to_scene)
         self._adj[from_scene].append(Edge(to_scene, label, trust_change))
 
-    def get_choices(self, scene_id: str) -> list[Edge]:
-        """Return all outgoing edges (choices) from a scene."""
+    def get_choices(self, scene_id: str) -> List[Edge]:
+        """Return all outgoing edges (player choices) from this scene."""
         return self._adj.get(scene_id, [])
 
-    def has_path(self, start: str, end: str) -> bool:
-        """BFS — return True if end is reachable from start."""
-        if start not in self._adj:
-            return False
-        visited: set[str] = set()
-        queue:   deque[str] = deque([start])
+    def has_path(self, start: str, goal: str) -> bool:
+        """BFS — return True if goal is reachable from start."""
+        if start == goal:
+            return True
+        visited: set = set()
+        queue = deque([start])
         while queue:
             current = queue.popleft()
-            if current == end:
-                return True
             if current in visited:
                 continue
             visited.add(current)
             for edge in self._adj.get(current, []):
+                if edge.to_scene == goal:
+                    return True
                 queue.append(edge.to_scene)
         return False
 
     def display(self) -> None:
-        """Print a rich Table of all edges.
-        Trust column: green if positive, red if negative, dim if zero."""
+        """Print the full edge map as a rich Table."""
         table = Table(
-            title="[bold cyan]Scene Graph — Edges[/bold cyan]",
+            title="[bold cyan]Story Graph — Edge Map[/bold cyan]",
             box=box.ROUNDED,
             border_style="cyan",
             header_style="bold cyan",
         )
-        table.add_column("From",         justify="left",   min_width=16)
-        table.add_column("To",           justify="left",   min_width=16)
-        table.add_column("Choice",       justify="left",   min_width=24)
-        table.add_column("Trust Change", justify="center", min_width=12)
+        table.add_column("From",        min_width=22)
+        table.add_column("Choice",      min_width=38)
+        table.add_column("To",          min_width=22)
+        table.add_column("Trust Δ",     justify="center", min_width=8)
 
         for from_scene, edges in self._adj.items():
-            for edge in edges:
-                if edge.trust_change > 0:
-                    trust_style = "green"
-                    trust_str   = f"+{edge.trust_change}"
-                elif edge.trust_change < 0:
-                    trust_style = "red"
-                    trust_str   = str(edge.trust_change)
-                else:
-                    trust_style = "dim"
-                    trust_str   = "0"
-
+            for e in edges:
+                c = "green" if e.trust_change >= 0 else "red"
+                s = "+" if e.trust_change >= 0 else ""
                 table.add_row(
-                    from_scene,
-                    edge.to_scene,
-                    edge.label,
-                    Text(trust_str, style=f"bold {trust_style}"),
+                    Text(from_scene,  style="dim"),
+                    Text(e.label,     style="white"),
+                    Text(e.to_scene,  style="cyan"),
+                    Text(f"{s}{e.trust_change}", style=f"bold {c}"),
                 )
-
         console.print(table)
+def main():
+    # 1. Initialize the graph
+    story = StoryGraph()
 
+    # 2. Build the story structure (Scenes and Edges)
+    # add_edge automatically calls add_scene for us
+    story.add_edge("Forest Entrance", "Dark Cave", "Enter the creepy cave", trust_change=-2)
+    story.add_edge("Forest Entrance", "Sunlit Clearing", "Follow the butterflies", trust_change=5)
+    story.add_edge("Dark Cave", "Treasure Room", "Unlock the iron door", trust_change=10)
+    story.add_edge("Sunlit Clearing", "Treasure Room", "Climb the secret vine", trust_change=3)
 
-# ------------------------------------------------------------------ #
-#  Demo                                                               #
-# ------------------------------------------------------------------ #
+    # 3. Display the full map
+    story.display()
+
+    # 4. Test the BFS pathfinding (has_path)
+    start_point = "Forest Entrance"
+    ending = "Treasure Room"
+    
+    if story.has_path(start_point, ending):
+        print(f"Success! A path exists from '{start_point}' to '{ending}'.")
+    else:
+        print(f"Oh no! The ending '{ending}' is unreachable.")
+
+    # 5. Check choices for a specific scene
+    print("\nChoices at the Forest Entrance:")
+    choices = story.get_choices("Forest Entrance")
+    for choice in choices:
+        print(f"- {choice.label} (Changes trust by: {choice.trust_change})")
 
 if __name__ == "__main__":
-    console.print()
-    console.rule("[bold red]Directed Graph Demo[/bold red]")
-    console.print()
-
-    graph = StoryGraph()
-
-    # 4 scenes
-    graph.add_scene("PERIMETER")
-    graph.add_scene("LOBBY")
-    graph.add_scene("HOSTAGE_AREA")
-    graph.add_scene("VAULT")
-
-    # 3 edges
-    graph.add_edge("PERIMETER",    "LOBBY",        "Enter the building",      trust_change=0)
-    graph.add_edge("LOBBY",        "HOSTAGE_AREA", "Move to teller counters", trust_change=2)
-    graph.add_edge("LOBBY",        "VAULT",        "Force open vault door",   trust_change=-3)
-
-    graph.display()
-    console.print()
-
-    # has_path checks
-    checks = [
-        ("PERIMETER", "VAULT"),
-        ("PERIMETER", "HOSTAGE_AREA"),
-        ("VAULT",     "LOBBY"),
-    ]
-    for start, end in checks:
-        result = graph.has_path(start, end)
-        colour = "green" if result else "red"
-        console.print(
-            f"has_path([cyan]{start}[/cyan] → [cyan]{end}[/cyan]) = "
-            f"[bold {colour}]{result}[/bold {colour}]"
-        )
-    console.print()
+    main()
